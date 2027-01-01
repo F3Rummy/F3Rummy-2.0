@@ -1,0 +1,8 @@
+[{
+      "relation": ["delegate_permission/common.handle_all_urls"],
+      "target": {
+        "namespace": "android_app",
+        "package_name": "com.f3rummy.app",
+        "sha256_cert_fingerprints": ["20:9E:58:C7:0F:24:E4:EF:39:28:F4:BD:60:CC:AA:8D:BC:0E:57:CB:2D:93:B1:CE:BF:08:4C:DC:52:B8:E7:1C"]
+      }
+    }]

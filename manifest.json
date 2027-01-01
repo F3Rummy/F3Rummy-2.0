@@ -1,0 +1,22 @@
+{
+  "name": "F3 Rummy",
+  "short_name": "F3 Rummy",
+  "start_url": "/F3Rummy-2.0/",
+  "scope": "/F3Rummy-2.0/",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#050d1a",
+  "theme_color": "#0f2038",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

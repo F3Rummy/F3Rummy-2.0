@@ -1491,7 +1491,7 @@
                 roomState.players.forEach((p) => { if (roomState.backupTime[p.id] === undefined) roomState.backupTime[p.id] = 120; if (roomState.graceTurnsUsed[p.id] === undefined) roomState.graceTurnsUsed[p.id] = 0; roomState.missedPicks[p.id] = 0; roomState.pickedThisRound[p.id] = false; });
                 selectedCardId = null; selectedCardIds = []; myHandGroups = [];
                 if (nextRoundCountdownTimer) { clearInterval(nextRoundCountdownTimer); nextRoundCountdownTimer = null; }
-                closeOnlineScores(); startHostTurnTimer(); broadcastRoomState();
+                closeOnlineScores(); closeDiscardedCardsModal(); startHostTurnTimer(); broadcastRoomState();
             }
 
             function advanceTurn() {
@@ -1519,7 +1519,11 @@
                     if (!pending.length) finalizeDeclaringRound(); else broadcastRoomState();
                     return;
                 }
-                if (msg.action === 'nextRound') { startNewOnlineRound(); return; }
+                if (msg.action === 'nextRound') {
+                    if (roomState.phase !== 'round_over') return;
+                    startNewOnlineRound();
+                    return;
+                }
                 if (msg.action === 'rejoin') {
                     const targetId = msg.targetId || senderId;
                     const { canRejoin, rejoinScore } = getOnlineRejoinInfo();
@@ -1551,13 +1555,17 @@
                 const current = roomState.players[roomState.turnIdx];
                 if (!current || current.id !== senderId) return;
                 if (msg.action === 'drawClosed' && !roomState.hasDrawn) {
+                    if (!Array.isArray(roomState.deck)) roomState.deck = [];
+                    if (!Array.isArray(roomState.discard)) roomState.discard = [];
                     if (roomState.deck.length === 0 && roomState.discard.length > 1) { const top = roomState.discard.pop(); roomState.deck = roomState.discard.sort(() => Math.random() - 0.5); roomState.discard = [top]; }
                     const card = roomState.deck.pop();
                     if (card) { if (!roomState.missedPicks) roomState.missedPicks = {}; roomState.missedPicks[senderId] = 0; if (!roomState.pickedThisRound) roomState.pickedThisRound = {}; roomState.pickedThisRound[senderId] = true; roomState.hands[senderId].push(card); roomState.hasDrawn = true; broadcastRoomState(); }
                 } else if (msg.action === 'drawOpen' && !roomState.hasDrawn) {
+                    if (!Array.isArray(roomState.discard)) roomState.discard = [];
                     const card = roomState.discard.pop();
                     if (card) { if (!roomState.missedPicks) roomState.missedPicks = {}; roomState.missedPicks[senderId] = 0; if (!roomState.pickedThisRound) roomState.pickedThisRound = {}; roomState.pickedThisRound[senderId] = true; roomState.hands[senderId].push(card); roomState.hasDrawn = true; broadcastRoomState(); }
                 } else if (msg.action === 'discard' && roomState.hasDrawn) {
+                    if (!Array.isArray(roomState.discard)) roomState.discard = [];
                     const hand = roomState.hands[senderId], idx = hand.findIndex((c) => c.id === msg.cardId);
                     if (idx !== -1) { const [rem] = hand.splice(idx, 1); roomState.discard.push(rem); advanceTurn(); broadcastRoomState(); }
                 } else if ((msg.action === 'drop' && !roomState.hasDrawn) || msg.action === 'midDrop') {
@@ -1581,6 +1589,7 @@
                     broadcastRoomState();
                 } else if (msg.action === 'declare' && roomState.hasDrawn) {
                     if (roomState.dropped[senderId] || (roomState.eliminated && roomState.eliminated[senderId])) return;
+                    if (!Array.isArray(roomState.discard)) roomState.discard = [];
                     const rules = roomState.rules || defaultRoomRules(), hand = roomState.hands[senderId], idx = hand.findIndex((c) => c.id === msg.cardId);
                     if (idx !== -1) { const [fin] = hand.splice(idx, 1); roomState.discard.push(fin); }
                     if (Array.isArray(msg.groups)) { if (!roomState.playerGroups) roomState.playerGroups = {}; roomState.playerGroups[senderId] = msg.groups; }
@@ -1610,10 +1619,43 @@
                 }
             }
 
-            function sendAction(action, extra = {}) {
-                if (!roomState) return;
-                if (isHost) handleHostAction(myPeerId, { action, ...extra });
-                else if (fbActionsRef) fbActionsRef.push({ senderId: myPeerId, action, ...extra });
+            function computeSmartSortedGroups(hand, wildRank) {
+                const groups = buildAutoGroups(hand, wildRank);
+                if (!groups.length) return groups;
+                const byId = Object.fromEntries(hand.map((c) => [c.id, c]));
+                const suitRank = { '♠': 0, '♥': 1, '♦': 2, '♣': 3, '★': 4 };
+                const cardVal = (c) => (c.isJoker ? 99 : RANKS.indexOf(c.rank));
+                const validGroups = [];
+                const looseCards = [];
+                groups.forEach((gIds) => {
+                    const gCards = gIds.map((id) => byId[id]).filter(Boolean);
+                    if (evaluateMeldGroup(gCards, wildRank).valid) validGroups.push(gIds);
+                    else looseCards.push(...gCards);
+                });
+                const bySuit = {};
+                looseCards.forEach((c) => {
+                    const key = c.isJoker ? '★' : c.suit;
+                    if (!bySuit[key]) bySuit[key] = [];
+                    bySuit[key].push(c);
+                });
+                const suitGroups = [];
+                const singles = [];
+                Object.keys(bySuit).sort((a, b) => (suitRank[a] ?? 9) - (suitRank[b] ?? 9)).forEach((key) => {
+                    const sorted = bySuit[key].sort((a, b) => cardVal(a) - cardVal(b));
+                    if (sorted.length === 1) singles.push(sorted[0]);
+                    else suitGroups.push(sorted.map((c) => c.id));
+                });
+                if (singles.length > 0) {
+                    const singleIds = singles.map((c) => c.id);
+                    if (singleIds.length === 1 && suitGroups.length > 0) suitGroups[suitGroups.length - 1].push(...singleIds);
+                    else suitGroups.push(singleIds);
+                }
+                const combined = [...validGroups, ...suitGroups];
+                while (combined.length > MAX_HAND_GROUPS) {
+                    const last = combined.pop();
+                    combined[combined.length - 1].push(...last);
+                }
+                return combined;
             }
 
             function renderOnlineGameUI() {
@@ -1664,7 +1706,6 @@
                     else { timerEl.textContent = `Backup: ${curB}s`; timerEl.className = 'px-2.5 py-1 rounded-full bg-amber-500/25 border border-amber-400/50 text-amber-200 text-xs font-mono font-bold animate-pulse'; }
                 } else { if (timerEl) timerEl.classList.add('hidden'); if (backupEl) backupEl.classList.add('hidden'); }
 
-                // Anti-clockwise seating with local player always at bottom center
                 const avatarsLayer = el('tableAvatarsLayer');
                 if (avatarsLayer) {
                     const seatMap = {
@@ -1779,25 +1820,16 @@
                         e.dataTransfer.effectAllowed = 'move';
                         btn.classList.add('dragging');
                     });
-                    btn.addEventListener('dragend', () => {
-                        btn.classList.remove('dragging');
-                        draggedCardId = null;
-                    });
+                    btn.addEventListener('dragend', () => { btn.classList.remove('dragging'); draggedCardId = null; });
                     let startX = 0, startY = 0, isDraggingTouch = false, lastDropEl = null;
                     btn.addEventListener('touchstart', (e) => {
                         if (e.touches.length !== 1) return;
-                        startX = e.touches[0].clientX;
-                        startY = e.touches[0].clientY;
-                        isDraggingTouch = false;
-                        draggedCardId = btn.dataset.cardId;
+                        startX = e.touches[0].clientX; startY = e.touches[0].clientY; isDraggingTouch = false; draggedCardId = btn.dataset.cardId;
                     }, { passive: true });
                     btn.addEventListener('touchmove', (e) => {
                         if (e.touches.length !== 1 || !draggedCardId) return;
                         const tx = e.touches[0].clientX, ty = e.touches[0].clientY;
-                        if (!isDraggingTouch && Math.hypot(tx - startX, ty - startY) > 10) {
-                            isDraggingTouch = true;
-                            btn.classList.add('dragging');
-                        }
+                        if (!isDraggingTouch && Math.hypot(tx - startX, ty - startY) > 10) { isDraggingTouch = true; btn.classList.add('dragging'); }
                         if (!isDraggingTouch) return;
                         e.preventDefault();
                         const under = document.elementFromPoint(tx, ty);
@@ -1814,9 +1846,7 @@
                         const touch = e.changedTouches[0];
                         const under = touch ? document.elementFromPoint(touch.clientX, touch.clientY) : null;
                         const dropEl = under ? under.closest('[data-drop-group], #btnDrawOpen, #tableDeclareZone') : null;
-                        const cid = draggedCardId;
-                        draggedCardId = null;
-                        isDraggingTouch = false;
+                        const cid = draggedCardId; draggedCardId = null; isDraggingTouch = false;
                         if (!dropEl) return;
                         if (dropEl.id === 'tableDeclareZone') {
                             if (!roomState || roomState.phase !== 'playing') return;
@@ -1827,8 +1857,7 @@
                             if (!roomState || roomState.phase !== 'playing') return;
                             const cur = roomState.players[roomState.turnIdx];
                             if (!cur || cur.id !== myPeerId || !roomState.hasDrawn) { showToast('Draw a card first before discarding!'); return; }
-                            selectedCardIds = []; selectedCardId = null;
-                            sendAction('discard', { cardId: cid });
+                            selectedCardIds = []; selectedCardId = null; sendAction('discard', { cardId: cid });
                         } else if (dropEl.dataset && dropEl.dataset.dropGroup !== undefined) {
                             const target = dropEl.dataset.dropGroup;
                             myHandGroups = myHandGroups.map((g) => g.filter((id) => id !== cid)).filter((g) => g.length > 0);
@@ -1837,29 +1866,19 @@
                                 myHandGroups.push([cid]);
                             } else {
                                 const tIdx = Math.min(Number(target), myHandGroups.length);
-                                if (myHandGroups[tIdx]) myHandGroups[tIdx].push(cid);
-                                else myHandGroups.push([cid]);
+                                if (myHandGroups[tIdx]) myHandGroups[tIdx].push(cid); else myHandGroups.push([cid]);
                             }
-                            selectedCardIds = []; selectedCardId = null;
-                            syncGroupsToHost();
-                            renderOnlineGameUI();
+                            selectedCardIds = []; selectedCardId = null; syncGroupsToHost(); renderOnlineGameUI();
                         }
                     });
                 });
 
-                // Desktop HTML5 drag-and-drop onto existing groups & "+ New Group"
                 el('myHandContainer').querySelectorAll('[data-drop-group]').forEach((zone) => {
-                    zone.addEventListener('dragover', (e) => {
-                        e.preventDefault();
-                        e.dataTransfer.dropEffect = 'move';
-                        zone.classList.add('drag-over');
-                    });
+                    zone.addEventListener('dragover', (e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; zone.classList.add('drag-over'); });
                     zone.addEventListener('dragleave', () => zone.classList.remove('drag-over'));
                     zone.addEventListener('drop', (e) => {
-                        e.preventDefault();
-                        zone.classList.remove('drag-over');
-                        const cid = e.dataTransfer.getData('text/plain') || draggedCardId;
-                        if (!cid) return;
+                        e.preventDefault(); zone.classList.remove('drag-over');
+                        const cid = e.dataTransfer.getData('text/plain') || draggedCardId; if (!cid) return;
                         const target = zone.dataset.dropGroup;
                         myHandGroups = myHandGroups.map((g) => g.filter((id) => id !== cid)).filter((g) => g.length > 0);
                         if (target === 'new') {
@@ -1867,16 +1886,12 @@
                             myHandGroups.push([cid]);
                         } else {
                             const tIdx = Math.min(Number(target), myHandGroups.length);
-                            if (myHandGroups[tIdx]) myHandGroups[tIdx].push(cid);
-                            else myHandGroups.push([cid]);
+                            if (myHandGroups[tIdx]) myHandGroups[tIdx].push(cid); else myHandGroups.push([cid]);
                         }
-                        selectedCardIds = []; selectedCardId = null;
-                        syncGroupsToHost();
-                        renderOnlineGameUI();
+                        selectedCardIds = []; selectedCardId = null; syncGroupsToHost(); renderOnlineGameUI();
                     });
                 });
 
-                // Desktop drop-to-discard on Open Pile
                 const openDiscardEl = el('btnDrawOpen');
                 if (openDiscardEl && !openDiscardEl.dataset.dndBound) {
                     openDiscardEl.dataset.dndBound = '1';
@@ -1888,12 +1903,10 @@
                         if (!cid || !roomState || roomState.phase !== 'playing') return;
                         const cur = roomState.players[roomState.turnIdx];
                         if (!cur || cur.id !== myPeerId || !roomState.hasDrawn) { showToast('Draw a card first before discarding!'); return; }
-                        selectedCardIds = []; selectedCardId = null;
-                        sendAction('discard', { cardId: cid });
+                        selectedCardIds = []; selectedCardId = null; sendAction('discard', { cardId: cid });
                     });
                 }
 
-                // Desktop drop-to-declare on Declare Zone
                 const declareZoneEl = el('tableDeclareZone');
                 if (declareZoneEl && !declareZoneEl.dataset.dndBound) {
                     declareZoneEl.dataset.dndBound = '1';
@@ -1944,48 +1957,7 @@
                 }
             }
 
-            function defaultRoomRules() { return { decks: 2, jokersPerDeck: 1, maxPlayers: 7, firstDrop: 25, midDrop: 50, fullCount: 80, poolLimit: 201, allowRejoin: true }; }
-            function getClientId() {
-                let cid = null; try { cid = localStorage.getItem('f3_rummy_client_id'); } catch (e) {}
-                if (!cid) { cid = 'p_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4); try { localStorage.setItem('f3_rummy_client_id', cid); } catch (e) {} }
-                return cid;
-            }
-            function createPrivateRoom() {
-                myName = (el('inputPlayerName') ? el('inputPlayerName').value : '').trim();
-                if (!myName) { showToast('Please enter your name first.'); return; }
-                if (!rtdb) { showToast('Firebase failed to load. Check internet.'); return; }
-                cleanupPeer();
-                const code = generateRoomCode(); currentRoomCode = code; isHost = true; myPeerId = getClientId();
-                saveOnlineSession(code, myName); showToast('Creating room ' + code + '...');
-                roomState = { code, hostId: myPeerId, phase: 'lobby', rules: defaultRoomRules(), players: [{ id: myPeerId, name: myName }], scores: { [myPeerId]: 0 }, round: 0, roundHistory: [] };
-                fbRoomRef = rtdb.ref('rooms/' + code); fbActionsRef = fbRoomRef.child('actions');
-                fbRoomRef.set({ state: roomState, createdAt: firebase.database.ServerValue.TIMESTAMP }).then(() => {
-                    applyRoomState(roomState); attachHostActionListener(); setupPresenceAndHostMigration(); setupChatAndVoice();
-                }).catch((err) => showToast('Room error: ' + (err && err.message ? err.message : 'Could not create room')));
-            }
-            function joinPrivateRoom() {
-                myName = (el('inputPlayerName') ? el('inputPlayerName').value : '').trim();
-                if (!myName) { showToast('Please enter your name first.'); return; }
-                const code = el('inputJoinCode').value.replace(/\s+/g, '').toUpperCase();
-                if (code.length < 4) { showToast('Enter a valid room code.'); return; }
-                if (!rtdb) { showToast('Firebase failed to load. Check internet.'); return; }
-                cleanupPeer();
-                currentRoomCode = code; isHost = false; myPeerId = getClientId();
-                saveOnlineSession(code, myName); showToast('Joining room ' + code + '...');
-                fbRoomRef = rtdb.ref('rooms/' + code); fbActionsRef = fbRoomRef.child('actions');
-                fbRoomRef.child('state').once('value').then((snap) => {
-                    const state = snap.val();
-                    if (!state) { showToast('Room ' + code + ' not found.'); cleanupPeer(); return; }
-                    const rules = state.rules || defaultRoomRules();
-                    const existing = (state.players || []).find((p) => p.name.toLowerCase() === myName.toLowerCase());
-                    if (!existing && state.phase !== 'lobby') { showToast('Game already started! New players cannot join.'); cleanupPeer(); return; }
-                    if (!existing && (state.players || []).length >= rules.maxPlayers) { showToast('Room is full!'); cleanupPeer(); return; }
-                    fbActionsRef.push({ senderId: myPeerId, action: 'join', name: myName });
-                    fbStateHandler = fbRoomRef.child('state').on('value', (s) => { const u = s.val(); if (u) applyRoomState(u); });
-                    setupPresenceAndHostMigration(); setupChatAndVoice();
-                }).catch((err) => showToast('Join error: ' + (err && err.message ? err.message : 'Could not connect')));
-            }
-
+            // -------- CHAT & WEBRTC VOICE HELPERS --------
             function setupChatAndVoice() {
                 if (!fbRoomRef || !myPeerId || (roomState && roomState.isBotGame)) return;
                 if (el('btnToggleChat')) el('btnToggleChat').classList.remove('hidden');
@@ -1994,12 +1966,21 @@
                     fbChatRef = fbRoomRef.child('chat');
                     fbChatHandler = fbChatRef.limitToLast(50).on('child_added', (snap) => {
                         const msg = snap.val(); if (!msg) return; appendChatMessage(msg);
-                        if (!isChatOpen && msg.senderId !== myPeerId) { chatUnreadCount++; if (el('chatUnreadBadge')) { el('chatUnreadBadge').textContent = String(chatUnreadCount > 9 ? '9+' : chatUnreadCount); el('chatUnreadBadge').classList.remove('hidden'); } }
+                        if (!isChatOpen && msg.senderId !== myPeerId) {
+                            chatUnreadCount++;
+                            if (el('chatUnreadBadge')) {
+                                el('chatUnreadBadge').textContent = String(chatUnreadCount > 9 ? '9+' : chatUnreadCount);
+                                el('chatUnreadBadge').classList.remove('hidden');
+                            }
+                        }
                     });
                 }
                 if (!fbVoiceSignalHandler) {
                     fbVoiceSignalRef = fbRoomRef.child('voiceSignals/' + myPeerId);
-                    fbVoiceSignalHandler = fbVoiceSignalRef.on('child_added', (snap) => { const sig = snap.val(); snap.ref.remove(); if (sig && sig.from && sig.from !== myPeerId) handleVoiceSignal(sig); });
+                    fbVoiceSignalHandler = fbVoiceSignalRef.on('child_added', (snap) => {
+                        const sig = snap.val(); snap.ref.remove();
+                        if (sig && sig.from && sig.from !== myPeerId) handleVoiceSignal(sig);
+                    });
                 }
             }
             function appendChatMessage(msg) {
@@ -2018,7 +1999,9 @@
                 const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
                 voicePeers[peerId] = pc;
                 if (localAudioStream) localAudioStream.getTracks().forEach((t) => pc.addTrack(t, localAudioStream));
-                pc.onicecandidate = (e) => { if (e.candidate && fbRoomRef) fbRoomRef.child('voiceSignals/' + peerId).push({ from: myPeerId, type: 'candidate', candidate: e.candidate.toJSON ? e.candidate.toJSON() : e.candidate }); };
+                pc.onicecandidate = (e) => {
+                    if (e.candidate && fbRoomRef) fbRoomRef.child('voiceSignals/' + peerId).push({ from: myPeerId, type: 'candidate', candidate: e.candidate.toJSON ? e.candidate.toJSON() : e.candidate });
+                };
                 pc.ontrack = (e) => {
                     const c = el('remoteAudioContainer'); if (!c) return;
                     let a = document.getElementById('audio_' + peerId);
@@ -2030,9 +2013,16 @@
             async function handleVoiceSignal(sig) {
                 try {
                     const pc = getOrCreateVoicePeer(sig.from);
-                    if (sig.type === 'offer') { await pc.setRemoteDescription(new RTCSessionDescription(sig.sdp)); const ans = await pc.createAnswer(); await pc.setLocalDescription(ans); if (fbRoomRef) fbRoomRef.child('voiceSignals/' + sig.from).push({ from: myPeerId, type: 'answer', sdp: ans }); }
-                    else if (sig.type === 'answer') await pc.setRemoteDescription(new RTCSessionDescription(sig.sdp));
-                    else if (sig.type === 'candidate' && sig.candidate) await pc.addIceCandidate(new RTCIceCandidate(sig.candidate));
+                    if (sig.type === 'offer') {
+                        await pc.setRemoteDescription(new RTCSessionDescription(sig.sdp));
+                        const ans = await pc.createAnswer();
+                        await pc.setLocalDescription(ans);
+                        if (fbRoomRef) fbRoomRef.child('voiceSignals/' + sig.from).push({ from: myPeerId, type: 'answer', sdp: ans });
+                    } else if (sig.type === 'answer') {
+                        await pc.setRemoteDescription(new RTCSessionDescription(sig.sdp));
+                    } else if (sig.type === 'candidate' && sig.candidate) {
+                        await pc.addIceCandidate(new RTCIceCandidate(sig.candidate));
+                    }
                 } catch (e) {}
             }
             function updateMicBtnUI() {
@@ -2044,8 +2034,15 @@
                 if (!fbRoomRef || !roomState || roomState.isBotGame) return;
                 if (isMicOn) { stopVoiceChat(); showToast('Microphone turned off'); return; }
                 try {
-                    localAudioStream = await navigator.mediaDevices.getUserMedia({ audio: true }); isMicOn = true; updateMicBtnUI(); showToast('Microphone ON!');
-                    for (const p of (roomState.players || [])) { if (p.id === myPeerId) continue; const pc = getOrCreateVoicePeer(p.id); const offer = await pc.createOffer(); await pc.setLocalDescription(offer); fbRoomRef.child('voiceSignals/' + p.id).push({ from: myPeerId, type: 'offer', sdp: offer }); }
+                    localAudioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    isMicOn = true; updateMicBtnUI(); showToast('Microphone ON!');
+                    for (const p of (roomState.players || [])) {
+                        if (p.id === myPeerId) continue;
+                        const pc = getOrCreateVoicePeer(p.id);
+                        const offer = await pc.createOffer();
+                        await pc.setLocalDescription(offer);
+                        fbRoomRef.child('voiceSignals/' + p.id).push({ from: myPeerId, type: 'offer', sdp: offer });
+                    }
                 } catch (e) { showToast('Mic permission denied or unavailable.'); }
             }
             function stopVoiceChat() {
@@ -2056,159 +2053,395 @@
                 updateMicBtnUI();
             }
 
-            // -------- OFFLINE SCORECARD --------
-            let scState = null, scSortMode = 'default', editingRoundIndex = null, modalDraft = [];
-            function saveScState() { try { if (scState) localStorage.setItem(STORAGE_KEY, JSON.stringify(scState)); } catch (e) {} }
-            function loadScState() { try { const r = localStorage.getItem(STORAGE_KEY); return r ? JSON.parse(r) : null; } catch (e) { return null; } }
-            function saveLastGame(s) { try { if (s) localStorage.setItem(LAST_GAME_KEY, JSON.stringify(s)); } catch (e) {} }
-            function loadLastGame() { try { const r = localStorage.getItem(LAST_GAME_KEY); return r ? JSON.parse(r) : null; } catch (e) { return null; } }
-            function updateLastGameButtons() { const h = Boolean(loadLastGame()); if (el('btnScLastGame')) el('btnScLastGame').classList.toggle('hidden', !h); if (el('btnScSetupLastGame')) el('btnScSetupLastGame').classList.toggle('hidden', !h); }
-            function restoreLastGame() { const l = loadLastGame(); if (!l || !l.players) { showToast('No last game found.'); return; } scState = l; saveScState(); renderScBoard(); showView('viewScBoard'); showToast('Restored last scorecard game!'); }
+            // -------- OFFLINE SCORECARD STATE & HELPERS --------
+            let scState = null;
+            let scSortMode = 'default';
+            let editingRoundIndex = null;
+            let modalDraft = [];
+
+            function saveScState() {
+                try {
+                    if (scState) localStorage.setItem(STORAGE_KEY, JSON.stringify(scState));
+                } catch (e) { /* ignore */ }
+            }
+            function loadScState() {
+                try {
+                    const raw = localStorage.getItem(STORAGE_KEY);
+                    return raw ? JSON.parse(raw) : null;
+                } catch (e) { return null; }
+            }
+            function saveLastGame(state) {
+                try {
+                    if (state) localStorage.setItem(LAST_GAME_KEY, JSON.stringify(state));
+                } catch (e) { /* ignore */ }
+            }
+            function loadLastGame() {
+                try {
+                    const raw = localStorage.getItem(LAST_GAME_KEY);
+                    return raw ? JSON.parse(raw) : null;
+                } catch (e) { return null; }
+            }
+            function updateLastGameButtons() {
+                const hasLast = Boolean(loadLastGame());
+                if (el('btnScLastGame')) el('btnScLastGame').classList.toggle('hidden', !hasLast);
+                if (el('btnScSetupLastGame')) el('btnScSetupLastGame').classList.toggle('hidden', !hasLast);
+            }
+            function restoreLastGame() {
+                const last = loadLastGame();
+                if (!last || !last.players) { showToast('No last game found.'); return; }
+                scState = last;
+                saveScState();
+                renderScBoard();
+                showView('viewScBoard');
+                showToast('Restored last scorecard game!');
+            }
             function renderScSetupInputs(names = ['Player 1', 'Player 2', 'Player 3']) {
-                const c = el('scPlayerInputs'); if (!c) return;
-                c.innerHTML = names.map((n, idx) => `<div class="flex items-center gap-2"><span class="w-5 text-xs font-bold text-amber-300/80">${idx + 1}.</span><input type="text" data-sc-pname="${idx}" maxlength="16" value="${escapeHtml(n)}" placeholder="Player ${idx + 1}" class="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 focus:border-amber-400 focus:outline-none text-xs sm:text-sm font-semibold text-white">${names.length > 2 ? `<button type="button" data-sc-remove="${idx}" class="px-2 py-1 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-400/30 text-rose-300 text-xs font-bold">✕</button>` : ''}</div>`).join('');
-                c.querySelectorAll('[data-sc-remove]').forEach((b) => b.addEventListener('click', () => { const v = getScSetupNames(); v.splice(Number(b.dataset.scRemove), 1); renderScSetupInputs(v); }));
+                const container = el('scPlayerInputs');
+                if (!container) return;
+                container.innerHTML = names.map((n, idx) => `
+                    <div class="flex items-center gap-2">
+                        <span class="w-5 text-xs font-bold text-amber-300/80">${idx + 1}.</span>
+                        <input type="text" data-sc-pname="${idx}" maxlength="16" value="${escapeHtml(n)}" placeholder="Player ${idx + 1}" class="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 focus:border-amber-400 focus:outline-none text-xs sm:text-sm font-semibold text-white">
+                        ${names.length > 2 ? `<button type="button" data-sc-remove="${idx}" class="px-2 py-1 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-400/30 text-rose-300 text-xs font-bold">✕</button>` : ''}
+                    </div>`).join('');
+                container.querySelectorAll('[data-sc-remove]').forEach((btn) => {
+                    btn.addEventListener('click', () => {
+                        const vals = getScSetupNames();
+                        vals.splice(Number(btn.dataset.scRemove), 1);
+                        renderScSetupInputs(vals);
+                    });
+                });
             }
             function openScorecardEntry() {
-                scState = loadScState(); updateLastGameButtons();
-                if (scState && Array.isArray(scState.players) && scState.players.length >= 2) { renderScBoard(); showView('viewScBoard'); }
-                else { renderScSetupInputs(['Player 1', 'Player 2', 'Player 3']); showView('viewScSetup'); }
-            }
-            function getScSetupNames() { return Array.from(document.querySelectorAll('[data-sc-pname]')).map((i) => i.value.trim()); }
-            function computeScStats() {
-                const n = scState.players.length, totals = new Array(n).fill(0), eliminated = new Array(n).fill(false), prevElim = new Array(n).fill(false), rejoined = new Array(n).fill(false), canP = new Array(n).fill(false);
-                scState.entries.forEach((e) => {
-                    if (e.type === 'rejoin') { totals[e.playerIdx] = e.setTo; eliminated[e.playerIdx] = false; rejoined[e.playerIdx] = true; }
-                    else if (e.type === 'round') { rejoined.fill(false); for (let i = 0; i < n; i++) prevElim[i] = eliminated[i]; e.scores.forEach((s, i) => { if (s && s.val !== null && s.val !== undefined) totals[i] += Number(s.val) || 0; eliminated[i] = totals[i] >= scState.rules.targetLimit; }); }
-                });
-                let baseH = 0, found = false, activeCount = 0;
-                for (let i = 0; i < n; i++) {
-                    if (!eliminated[i]) activeCount++;
-                    if (!eliminated[i] && !rejoined[i]) { found = true; if (totals[i] > baseH) baseH = totals[i]; }
-                    canP[i] = eliminated[i] && !prevElim[i];
+                scState = loadScState();
+                updateLastGameButtons();
+                if (scState && Array.isArray(scState.players) && scState.players.length >= 2) {
+                    renderScBoard();
+                    showView('viewScBoard');
+                } else {
+                    renderScSetupInputs(['Player 1', 'Player 2', 'Player 3']);
+                    showView('viewScSetup');
                 }
-                if (!found) for (let i = 0; i < n; i++) if (!eliminated[i] && totals[i] > baseH) baseH = totals[i];
-                const nextR = scState.rules.rejoinRule === 'highest_plus_1' ? baseH + 1 : baseH;
-                const winnerIdx = activeCount === 1 ? eliminated.findIndex((isOut) => !isOut) : -1;
-                return { totals, eliminated, canPlayerRejoin: canP, nextRejoinScore: nextR, activeCount, winnerIdx, canRejoin: activeCount > 1 && (nextR + scState.rules.firstDrop) < scState.rules.targetLimit };
+            }
+            function getScSetupNames() {
+                return Array.from(document.querySelectorAll('[data-sc-pname]')).map((inp) => inp.value.trim());
+            }
+            function computeScStats() {
+                const n = scState.players.length;
+                const totals = new Array(n).fill(0);
+                const eliminated = new Array(n).fill(false);
+                const prevEliminated = new Array(n).fill(false);
+                const rejoinedThisCycle = new Array(n).fill(false);
+                const canPlayerRejoin = new Array(n).fill(false);
+                scState.entries.forEach((entry) => {
+                    if (entry.type === 'rejoin') {
+                        totals[entry.playerIdx] = entry.setTo;
+                        eliminated[entry.playerIdx] = false;
+                        rejoinedThisCycle[entry.playerIdx] = true;
+                    } else if (entry.type === 'round') {
+                        rejoinedThisCycle.fill(false);
+                        for (let i = 0; i < n; i++) prevEliminated[i] = eliminated[i];
+                        entry.scores.forEach((s, i) => {
+                            if (s && s.val !== null && s.val !== undefined) {
+                                totals[i] += Number(s.val) || 0;
+                            }
+                            eliminated[i] = totals[i] >= scState.rules.targetLimit;
+                        });
+                    }
+                });
+                let rejoinBaseHighest = 0;
+                let foundNonRejoinActive = false;
+                for (let i = 0; i < n; i++) {
+                    if (!eliminated[i] && !rejoinedThisCycle[i]) {
+                        foundNonRejoinActive = true;
+                        if (totals[i] > rejoinBaseHighest) rejoinBaseHighest = totals[i];
+                    }
+                    canPlayerRejoin[i] = eliminated[i] && !prevEliminated[i];
+                }
+                if (!foundNonRejoinActive) {
+                    for (let i = 0; i < n; i++) {
+                        if (!eliminated[i] && totals[i] > rejoinBaseHighest) rejoinBaseHighest = totals[i];
+                    }
+                }
+                const activeCount = eliminated.filter((isOut) => !isOut).length;
+                const elimCount = eliminated.filter((isOut) => isOut).length;
+                const winnerIdx = activeCount === 1 && elimCount > 0 ? eliminated.findIndex((isOut) => !isOut) : -1;
+                const nextRejoinScore = scState.rules.rejoinRule === 'highest_plus_1' ? rejoinBaseHighest + 1 : rejoinBaseHighest;
+                const canRejoin = winnerIdx === -1 && activeCount > 1 && (nextRejoinScore + scState.rules.firstDrop) < scState.rules.targetLimit;
+                return { totals, eliminated, canPlayerRejoin, nextRejoinScore, canRejoin, winnerIdx };
             }
             function renderScBoard() {
-                if (!scState) return; updateLastGameButtons();
+                if (!scState) return;
+                updateLastGameButtons();
                 const r = scState.rules;
-                el('scActiveRulesText').textContent = `D: ${r.firstDrop} • MD: ${r.midDrop} • F: ${r.fullCount} • Limit: ${r.targetLimit} • Rejoin: ${r.allowRejoin ? (r.rejoinRule === 'highest_plus_1' ? 'Highest Active + 1' : 'Same as Highest') : 'Off'}`;
-                const stats = computeScStats(), order = scState.players.map((_, i) => i);
+                const ruleLabel = r.rejoinRule === 'highest_plus_1' ? 'Highest Active + 1' : 'Same as Highest';
+                el('scActiveRulesText').textContent = `D: ${r.firstDrop} • MD: ${r.midDrop} • F: ${r.fullCount} • Limit: ${r.targetLimit} • Rejoin: ${r.allowRejoin ? ruleLabel : 'Off'}`;
+                const stats = computeScStats();
+                const order = scState.players.map((_, idx) => idx);
                 if (scSortMode === 'asc') order.sort((a, b) => stats.totals[a] - stats.totals[b]);
                 else if (scSortMode === 'desc') order.sort((a, b) => stats.totals[b] - stats.totals[a]);
-                const elimP = scState.players.map((name, idx) => ({ name, idx })).filter((p) => stats.canPlayerRejoin[p.idx]);
-                const rb = el('scRejoinBar');
-                if (stats.winnerIdx !== -1 && scState.entries.length > 0) {
-                    rb.className = 'mb-2.5 p-2.5 rounded-xl bg-emerald-500/20 border border-emerald-400/50 flex flex-wrap items-center justify-center gap-1.5';
-                    rb.innerHTML = `<span class="text-xs sm:text-sm font-extrabold text-emerald-200">🏆 ${escapeHtml(scState.players[stats.winnerIdx])} wins the game! (${stats.totals[stats.winnerIdx]} pts)</span>`;
-                } else if (r.allowRejoin && elimP.length && stats.activeCount > 1) {
-                    rb.className = 'mb-2.5 p-2 rounded-xl bg-rose-950/40 border border-rose-400/30 flex flex-wrap items-center gap-1.5';
-                    rb.innerHTML = stats.canRejoin
-                        ? `<span class="text-xs font-bold text-rose-200 mr-1">Out (≥${r.targetLimit}):</span>` + elimP.map((p) => `<button type="button" data-rejoin-idx="${p.idx}" class="px-3 py-1 rounded-lg bg-purple-600/30 hover:bg-purple-500/45 border border-purple-400/50 text-purple-100 text-xs font-bold transition">↻ Rejoin ${escapeHtml(p.name)} at ${stats.nextRejoinScore}</button>`).join('')
-                        : `<span class="text-xs font-bold text-rose-200 mr-1">Out (≥${r.targetLimit}):</span><span class="text-xs text-rose-200/90">Rejoin closed.</span>`;
-                    rb.querySelectorAll('[data-rejoin-idx]').forEach((b) => b.addEventListener('click', () => {
-                        const idx = Number(b.dataset.rejoinIdx), fs = computeScStats();
-                        if (!fs.canRejoin || !fs.canPlayerRejoin[idx]) return;
-                        scState.entries.push({ type: 'rejoin', playerIdx: idx, setTo: fs.nextRejoinScore }); saveScState(); renderScBoard();
-                    }));
-                } else rb.classList.add('hidden');
-                el('scTableHead').innerHTML = `<tr class="border-b border-amber-300/20 bg-slate-900/90 text-[10px] sm:text-xs uppercase tracking-wider text-amber-200/90 sticky top-0 z-10"><th class="py-1.5 px-2 font-semibold">#</th>${order.map((idx) => `<th class="py-1.5 px-2 font-semibold text-center ${stats.eliminated[idx] ? 'text-rose-400 line-through opacity-75' : ''}">${escapeHtml(scState.players[idx])}</th>`).join('')}</tr>`;
-                let lastR = -1; for (let k = scState.entries.length - 1; k >= 0; k--) if (scState.entries[k].type === 'round') { lastR = k; break; }
-                let rn = 0;
-                el('scTableBody').innerHTML = !scState.entries.length ? `<tr><td colspan="${scState.players.length + 1}" class="py-6 text-center text-xs text-slate-400">No rounds yet. Tap <strong>+ Add Round</strong> to begin!</td></tr>` : scState.entries.map((e, eIdx) => {
-                    if (e.type === 'rejoin') return `<tr class="border-b border-purple-400/15 bg-purple-950/25"><td class="py-1 px-2 text-[10px] font-bold text-purple-300">R</td><td colspan="${scState.players.length}" class="py-1 px-2 text-[11px] text-purple-200 font-medium">↻ <strong>${escapeHtml(scState.players[e.playerIdx])}</strong> rejoined at <strong>${e.setTo}</strong></td></tr>`;
-                    rn++; const isLast = eIdx === lastR;
-                    return `<tr class="border-b border-slate-800/80 ${isLast ? 'hover:bg-slate-900/60 cursor-pointer' : 'opacity-85'}" ${isLast ? `data-edit-round="${eIdx}"` : ''}><td class="py-1.5 px-2 text-[11px] font-bold text-amber-200/80">R${rn}${isLast ? ' <span class="text-[9px] text-amber-400">✎</span>' : ''}</td>${order.map((idx) => `<td class="py-1.5 px-2 text-center">${badgeHtml(e.scores[idx]?.code, e.scores[idx]?.val)}</td>`).join('')}</tr>`;
-                }).join('');
-                el('scTableBody').querySelectorAll('[data-edit-round]').forEach((row) => row.addEventListener('click', () => openRoundModal(Number(row.dataset.editRound))));
-                el('scTableFoot').innerHTML = `<tr class="bg-slate-900/95 border-t-2 border-amber-400/35 sticky bottom-0"><td class="py-2 px-2 text-[10px] sm:text-xs font-extrabold uppercase tracking-wider text-amber-300">Total</td>${order.map((idx) => `<td class="py-2 px-2 text-center font-extrabold text-xs sm:text-sm ${stats.eliminated[idx] ? 'text-rose-400' : 'text-amber-100'}">${stats.totals[idx]}${stats.eliminated[idx] ? '<span class="block text-[8px] uppercase text-rose-400 font-bold">Out</span>' : ''}</td>`).join('')}</tr>`;
-                el('btnScUndo').disabled = !scState.entries.length;
+
+                const rejoinBar = el('scRejoinBar');
+                if (rejoinBar) {
+                    rejoinBar.classList.add('hidden');
+                    rejoinBar.innerHTML = '';
+                }
             }
+
             function openRoundModal(editIdx = null) {
+                if (!scState) return;
+                if (editIdx !== null) {
+                    let lastRoundEntryIdx = -1;
+                    for (let k = scState.entries.length - 1; k >= 0; k--) {
+                        if (scState.entries[k].type === 'round') {
+                            lastRoundEntryIdx = k;
+                            break;
+                        }
+                    }
+                    if (editIdx !== lastRoundEntryIdx) {
+                        showToast('Only the most recent round can be edited.');
+                        return;
+                    }
+                }
                 editingRoundIndex = editIdx;
                 const stats = computeScStats();
-                if (editIdx !== null && scState.entries[editIdx]) { el('modalRoundTitle').textContent = 'Edit Round'; modalDraft = scState.entries[editIdx].scores.map((s) => ({ val: s && s.val !== null && s.val !== undefined ? s.val : '', code: s ? s.code : '' })); }
-                else { el('modalRoundTitle').textContent = 'Add Round'; modalDraft = scState.players.map((_, idx) => ({ val: stats.eliminated[idx] ? null : '', code: '' })); }
-                renderRoundModalRows(); el('modalRound').classList.remove('hidden'); el('modalRound').classList.add('flex');
+                if (editIdx !== null && scState.entries[editIdx]) {
+                    el('modalRoundTitle').textContent = 'Edit Round';
+                    modalDraft = scState.entries[editIdx].scores.map((s) => ({
+                        val: s && s.val !== null && s.val !== undefined ? s.val : '',
+                        code: s ? s.code : ''
+                    }));
+                } else {
+                    el('modalRoundTitle').textContent = 'Add Round';
+                    modalDraft = scState.players.map((_, idx) => ({
+                        val: stats.eliminated[idx] ? null : '',
+                        code: ''
+                    }));
+                }
+                renderRoundModalRows();
+                el('modalRound').classList.remove('hidden');
+                el('modalRound').classList.add('flex');
             }
-            function closeRoundModal() { el('modalRound').classList.add('hidden'); el('modalRound').classList.remove('flex'); }
-            function enforceSingleWinner(wIdx) { modalDraft.forEach((d, i) => { if (i !== wIdx && (d.code === 'W' || d.val === 0 || d.val === '0')) { d.val = ''; d.code = ''; } }); }
+
+            function closeRoundModal() {
+                if (!el('modalRound')) return;
+                el('modalRound').classList.add('hidden');
+                el('modalRound').classList.remove('flex');
+            }
+
+            function enforceSingleWinner(winnerIdx) {
+                let swapped = false;
+                modalDraft.forEach((d, i) => {
+                    if (i !== winnerIdx && (d.code === 'W' || d.val === 0 || d.val === '0')) {
+                        d.val = '';
+                        d.code = '';
+                        swapped = true;
+                    }
+                });
+                if (swapped) showToast(`Winner swapped to ${scState.players[winnerIdx]} (only 1 W allowed per round).`);
+            }
+
             function renderRoundModalRows() {
-                const r = scState.rules, stats = computeScStats(), c = el('modalRoundRows');
-                c.innerHTML = scState.players.map((name, idx) => {
-                    const d = modalDraft[idx], isWin = d.code === 'W' || d.val === 0 || d.val === '0', isOut = d.val === null;
-                    const proj = stats.totals[idx] + (d.val !== null && d.val !== '' ? Number(d.val) : 0);
-                    return `<div class="px-2.5 py-2 rounded-xl border ${isWin ? 'bg-emerald-950/35 border-emerald-400/50' : 'bg-slate-950/55 border-amber-300/15'} flex items-center justify-between gap-2"><div class="flex items-center gap-1.5 min-w-0 flex-shrink"><span class="font-bold text-xs sm:text-sm truncate ${isOut ? 'text-slate-500 line-through' : 'text-amber-100'}">${escapeHtml(name)}</span>${!isOut ? `<span class="text-[9px] sm:text-[10px] font-semibold text-slate-400">→<strong class="${proj >= r.targetLimit ? 'text-rose-400' : 'text-amber-200'}">${proj}</strong></span>` : ''}</div>${isOut ? '<span class="text-[10px] text-slate-500 italic">Out</span>' : `<div class="flex items-center gap-1"><button type="button" data-q="${idx}:W:0" class="px-1.5 sm:px-2 py-1 rounded-md text-[10px] sm:text-xs font-bold border ${isWin ? 'bg-emerald-500 text-slate-950 border-emerald-400' : 'bg-emerald-500/15 text-emerald-300 border-emerald-400/30'}">W</button><button type="button" data-q="${idx}:D:${r.firstDrop}" class="px-1.5 sm:px-2 py-1 rounded-md text-[10px] sm:text-xs font-bold border ${d.code === 'D' ? 'bg-sky-500 text-slate-950 border-sky-400' : 'bg-sky-500/15 text-sky-300 border-sky-400/30'}">D</button><button type="button" data-q="${idx}:MD:${r.midDrop}" class="px-1.5 sm:px-2 py-1 rounded-md text-[10px] sm:text-xs font-bold border ${d.code === 'MD' ? 'bg-amber-500 text-slate-950 border-amber-400' : 'bg-amber-500/15 text-amber-300 border-amber-400/30'}">MD</button><button type="button" data-q="${idx}:F:${r.fullCount}" class="px-1.5 sm:px-2 py-1 rounded-md text-[10px] sm:text-xs font-bold border ${d.code === 'F' ? 'bg-rose-500 text-white border-rose-400' : 'bg-rose-500/15 text-rose-300 border-rose-400/30'}">F</button><input type="number" min="0" max="${r.fullCount}" data-inp="${idx}" value="${d.val === '' ? '' : d.val}" placeholder="pts" class="w-11 sm:w-14 px-1 py-1 rounded-md bg-slate-900 border border-slate-600 text-[10px] sm:text-xs font-bold text-center text-white"></div>`}</div>`;
+                const r = scState.rules;
+                const stats = computeScStats();
+                const container = el('modalRoundRows');
+                if (!container) return;
+                container.innerHTML = scState.players.map((name, idx) => {
+                    const d = modalDraft[idx];
+                    const isWin = d.code === 'W' || d.val === 0 || d.val === '0';
+                    const isOut = d.val === null;
+                    const projectedTotal = stats.totals[idx] + (d.val !== null && d.val !== '' ? Number(d.val) : 0);
+                    return `
+                        <div class="px-2.5 py-2 rounded-xl border ${isWin ? 'bg-emerald-950/35 border-emerald-400/50' : 'bg-slate-950/55 border-amber-300/15'} flex items-center justify-between gap-2">
+                            <div class="flex items-center gap-1.5 min-w-0 flex-shrink">
+                                <span class="font-bold text-xs sm:text-sm truncate ${isOut ? 'text-slate-500 line-through' : 'text-amber-100'}">${escapeHtml(name)}</span>
+                                ${!isOut ? `<span class="text-[9px] sm:text-[10px] font-semibold text-slate-400 flex-shrink-0">→<strong class="${projectedTotal >= r.targetLimit ? 'text-rose-400' : 'text-amber-200'}">${projectedTotal}</strong></span>` : ''}
+                                ${isWin ? '<span class="px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[9px] font-bold flex-shrink-0">W</span>' : ''}
+                                ${isOut ? '<span class="px-1.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300 text-[9px] font-bold flex-shrink-0">OUT</span>' : ''}
+                            </div>
+                            ${isOut ? '<span class="text-[10px] text-slate-500 italic flex-shrink-0">Out</span>' : `
+                            <div class="flex flex-nowrap items-center gap-1 flex-shrink-0">
+                                <button type="button" data-q="${idx}:W:0" class="px-1.5 sm:px-2 py-1 rounded-md text-[10px] sm:text-xs font-bold border transition ${isWin ? 'bg-emerald-500 text-slate-950 border-emerald-400' : 'bg-emerald-500/15 hover:bg-emerald-500/30 text-emerald-300 border-emerald-400/30'}">W</button>
+                                <button type="button" data-q="${idx}:D:${r.firstDrop}" class="px-1.5 sm:px-2 py-1 rounded-md text-[10px] sm:text-xs font-bold border transition ${d.code === 'D' ? 'bg-sky-500 text-slate-950 border-sky-400' : 'bg-sky-500/15 hover:bg-sky-500/30 text-sky-300 border-sky-400/30'}">D</button>
+                                <button type="button" data-q="${idx}:MD:${r.midDrop}" class="px-1.5 sm:px-2 py-1 rounded-md text-[10px] sm:text-xs font-bold border transition ${d.code === 'MD' ? 'bg-amber-500 text-slate-950 border-amber-400' : 'bg-amber-500/15 hover:bg-amber-500/30 text-amber-300 border-amber-400/30'}">MD</button>
+                                <button type="button" data-q="${idx}:F:${r.fullCount}" class="px-1.5 sm:px-2 py-1 rounded-md text-[10px] sm:text-xs font-bold border transition ${d.code === 'F' ? 'bg-rose-500 text-white border-rose-400' : 'bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 border-rose-400/30'}">F</button>
+                                <input type="number" min="0" max="${r.fullCount}" data-inp="${idx}" value="${d.val === '' ? '' : d.val}" placeholder="pts" class="w-11 sm:w-14 px-1 py-1 rounded-md bg-slate-900 border border-slate-600 focus:border-amber-400 focus:outline-none text-[10px] sm:text-xs font-bold text-center text-white">
+                            </div>`}
+                        </div>`;
                 }).join('');
-                c.querySelectorAll('[data-q]').forEach((b) => b.addEventListener('click', () => { const [i, code, v] = b.dataset.q.split(':'); if (code === 'W') enforceSingleWinner(Number(i)); modalDraft[Number(i)] = { val: Number(v), code }; renderRoundModalRows(); }));
-                c.querySelectorAll('[data-inp]').forEach((inp) => inp.addEventListener('change', () => { const i = Number(inp.dataset.inp); if (inp.value === '') modalDraft[i] = { val: '', code: '' }; else { const num = Math.max(0, Number(inp.value) || 0); if (num === 0) { enforceSingleWinner(i); modalDraft[i] = { val: 0, code: 'W' }; } else modalDraft[i] = { val: num, code: '' }; } renderRoundModalRows(); }));
+
+                container.querySelectorAll('[data-q]').forEach((btn) => {
+                    btn.addEventListener('click', () => {
+                        const [iStr, code, valStr] = btn.dataset.q.split(':');
+                        const i = Number(iStr);
+                        const val = Number(valStr);
+                        if (code === 'W') enforceSingleWinner(i);
+                        modalDraft[i] = { val, code };
+                        renderRoundModalRows();
+                    });
+                });
+                container.querySelectorAll('[data-inp]').forEach((inp) => {
+                    inp.addEventListener('change', () => {
+                        const i = Number(inp.dataset.inp);
+                        if (inp.value === '') modalDraft[i] = { val: '', code: '' };
+                        else {
+                            const num = Math.max(0, Number(inp.value) || 0);
+                            if (num === 0) { enforceSingleWinner(i); modalDraft[i] = { val: 0, code: 'W' }; }
+                            else modalDraft[i] = { val: num, code: '' };
+                        }
+                        renderRoundModalRows();
+                    });
+                });
+            }
+
+            // -------- ONLINE ROOM CREATION & JOIN (FIREBASE RTDB) --------
+            function defaultRoomRules() {
+                return {
+                    decks: 2,
+                    jokersPerDeck: 1,
+                    maxPlayers: 7,
+                    firstDrop: 25,
+                    midDrop: 50,
+                    fullCount: 80,
+                    poolLimit: 201,
+                    allowRejoin: true
+                };
+            }
+
+            function getClientId() {
+                let cid = null;
+                try { cid = localStorage.getItem('f3_rummy_client_id'); } catch (e) {}
+                if (!cid) {
+                    cid = 'p_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+                    try { localStorage.setItem('f3_rummy_client_id', cid); } catch (e) {}
+                }
+                return cid;
+            }
+
+            function sendAction(action, extra = {}) {
+                if (!roomState) return;
+                if (isHost) {
+                    handleHostAction(myPeerId, { action, ...extra });
+                } else if (fbActionsRef) {
+                    fbActionsRef.push({ senderId: myPeerId, action, ...extra });
+                }
+            }
+
+            function createPrivateRoom() {
+                const nameInput = el('inputPlayerName');
+                myName = (nameInput ? nameInput.value : '').trim();
+                if (!myName) {
+                    showToast('Please enter your name first.');
+                    if (nameInput) nameInput.focus();
+                    return;
+                }
+                if (!rtdb) {
+                    showToast('Firebase failed to load. Check your internet connection.');
+                    return;
+                }
+                cleanupPeer();
+                const code = generateRoomCode();
+                currentRoomCode = code;
+                isHost = true;
+                myPeerId = getClientId();
+                saveOnlineSession(code, myName);
+                showToast('Creating room ' + code + '...');
+
+                roomState = {
+                    code,
+                    hostId: myPeerId,
+                    phase: 'lobby',
+                    rules: defaultRoomRules(),
+                    players: [{ id: myPeerId, name: myName }],
+                    scores: { [myPeerId]: 0 },
+                    round: 0,
+                    roundHistory: []
+                };
+
+                fbRoomRef = rtdb.ref('rooms/' + code);
+                fbActionsRef = fbRoomRef.child('actions');
+
+                fbRoomRef.set({ state: roomState, createdAt: firebase.database.ServerValue.TIMESTAMP }).then(() => {
+                    applyRoomState(roomState);
+                    attachHostActionListener();
+                    setupPresenceAndHostMigration();
+                    if (typeof setupChatAndVoice === 'function') setupChatAndVoice();
+                }).catch((err) => {
+                    showToast('Room error: ' + (err && err.message ? err.message : 'Could not create room'));
+                });
+            }
+
+            function joinPrivateRoom() {
+                const nameInput = el('inputPlayerName');
+                myName = (nameInput ? nameInput.value : '').trim();
+                if (!myName) {
+                    showToast('Please enter your name first.');
+                    if (nameInput) nameInput.focus();
+                    return;
+                }
+                const code = el('inputJoinCode').value.replace(/\s+/g, '').toUpperCase();
+                if (code.length < 4) { showToast('Enter a valid room code.'); return; }
+                if (!rtdb) {
+                    showToast('Firebase failed to load. Check your internet connection.');
+                    return;
+                }
+                cleanupPeer();
+                currentRoomCode = code;
+                isHost = false;
+                myPeerId = getClientId();
+                saveOnlineSession(code, myName);
+                showToast('Joining room ' + code + '...');
+
+                fbRoomRef = rtdb.ref('rooms/' + code);
+                fbActionsRef = fbRoomRef.child('actions');
+
+                fbRoomRef.child('state').once('value').then((snap) => {
+                    const state = snap.val();
+                    if (!state) {
+                        showToast('Room ' + code + ' not found. Check the code.');
+                        cleanupPeer();
+                        return;
+                    }
+                    const rules = state.rules || defaultRoomRules();
+                    const existing = (state.players || []).find((p) => p.name.toLowerCase() === myName.toLowerCase());
+                    if (!existing && state.phase !== 'lobby') {
+                        showToast('Game already started! New players cannot join.');
+                        cleanupPeer();
+                        return;
+                    }
+                    if (!existing && (state.players || []).length >= rules.maxPlayers) {
+                        showToast('Room is full!');
+                        cleanupPeer();
+                        return;
+                    }
+                    fbActionsRef.push({ senderId: myPeerId, action: 'join', name: myName });
+                    fbStateHandler = fbRoomRef.child('state').on('value', (s) => {
+                        const updated = s.val();
+                        if (updated) applyRoomState(updated);
+                    });
+                    setupPresenceAndHostMigration();
+                    if (typeof setupChatAndVoice === 'function') setupChatAndVoice();
+                }).catch((err) => {
+                    showToast('Join error: ' + (err && err.message ? err.message : 'Could not connect'));
+                });
             }
 
             function syncRulesFromLobbyInputs() {
                 if (!isHost || !roomState) return;
-                const pc = el('roomRulePool').value, pl = pc === 'custom' ? Math.max(10, Number(el('roomRulePoolCustom').value) || 251) : Number(pc);
-                el('roomRulePoolCustomWrap').classList.toggle('hidden', pc !== 'custom');
-                roomState.rules = { decks: Math.max(1, Number(el('roomRuleDecks').value) || 2), jokersPerDeck: Math.max(0, Number(el('roomRuleJokers').value) || 1), maxPlayers: Math.max(2, Math.min(7, Number(el('roomRuleMaxPlayers').value) || 7)), firstDrop: Math.max(1, Number(el('roomRuleDrop').value) || 25), midDrop: Math.max(1, Number(el('roomRuleMidDrop').value) || 50), fullCount: Math.max(1, Number(el('roomRuleFull').value) || 80), poolLimit: pl, allowRejoin: Boolean(el('roomRuleRejoin').checked) };
+                const poolChoice = el('roomRulePool').value;
+                const poolLimit = poolChoice === 'custom' ? Math.max(10, Number(el('roomRulePoolCustom').value) || 251) : Number(poolChoice);
+                el('roomRulePoolCustomWrap').classList.toggle('hidden', poolChoice !== 'custom');
+                roomState.rules = {
+                    decks: Math.max(1, Number(el('roomRuleDecks').value) || 2),
+                    jokersPerDeck: Math.max(0, Number(el('roomRuleJokers').value) || 1),
+                    maxPlayers: Math.max(2, Math.min(7, Number(el('roomRuleMaxPlayers').value) || 7)),
+                    firstDrop: Math.max(1, Number(el('roomRuleDrop').value) || 25),
+                    midDrop: Math.max(1, Number(el('roomRuleMidDrop').value) || 50),
+                    fullCount: Math.max(1, Number(el('roomRuleFull').value) || 80),
+                    poolLimit,
+                    allowRejoin: Boolean(el('roomRuleRejoin').checked)
+                };
                 broadcastRoomState();
-            }
-
-            function computeSmartSortedGroups(hand, wildRank) {
-                const groups = buildAutoGroups(hand, wildRank);
-                if (!groups.length) return groups;
-                const byId = Object.fromEntries(hand.map((c) => [c.id, c]));
-                const suitRank = { '♠': 0, '♥': 1, '♦': 2, '♣': 3, '★': 4 };
-                const cardVal = (c) => (c.isJoker ? 99 : RANKS.indexOf(c.rank));
-
-                // Separate already-valid meld groups from loose ungrouped cards
-                const validGroups = [];
-                const looseCards = [];
-                groups.forEach((gIds) => {
-                    const gCards = gIds.map((id) => byId[id]).filter(Boolean);
-                    if (evaluateMeldGroup(gCards, wildRank).valid) {
-                        validGroups.push(gIds);
-                    } else {
-                        looseCards.push(...gCards);
-                    }
-                });
-
-                // Group loose cards by suit and sort ascending by rank (A -> K)
-                const bySuit = {};
-                looseCards.forEach((c) => {
-                    const key = c.isJoker ? '★' : c.suit;
-                    if (!bySuit[key]) bySuit[key] = [];
-                    bySuit[key].push(c);
-                });
-                const suitGroups = [];
-                const singles = [];
-                Object.keys(bySuit)
-                    .sort((a, b) => (suitRank[a] ?? 9) - (suitRank[b] ?? 9))
-                    .forEach((key) => {
-                        const sorted = bySuit[key].sort((a, b) => cardVal(a) - cardVal(b));
-                        if (sorted.length === 1) {
-                            singles.push(sorted[0]);
-                        } else {
-                            suitGroups.push(sorted.map((c) => c.id));
-                        }
-                    });
-                if (singles.length > 0) {
-                    const singleIds = singles.map((c) => c.id);
-                    if (singleIds.length === 1 && suitGroups.length > 0) {
-                        suitGroups[suitGroups.length - 1].push(...singleIds);
-                    } else {
-                        suitGroups.push(singleIds);
-                    }
-                }
-
-                // Keep total groups within MAX_HAND_GROUPS (6)
-                const combined = [...validGroups, ...suitGroups];
-                while (combined.length > MAX_HAND_GROUPS) {
-                    const last = combined.pop();
-                    combined[combined.length - 1].push(...last);
-                }
-                return combined;
             }
 
             function updateAutoSortBtnUI() {
@@ -2234,8 +2467,26 @@
             el('btnScStartGame').addEventListener('click', () => {
                 const names = getScSetupNames().filter((n) => n.length > 0);
                 if (names.length < 2) { showToast('Add at least 2 player names.'); return; }
-                scState = { players: names.slice(0, 7), rules: { firstDrop: Math.max(1, Number(el('scFirstDrop').value) || 25), midDrop: Math.max(1, Number(el('scMidDrop').value) || 50), fullCount: Math.max(1, Number(el('scFullCount').value) || 80), targetLimit: Math.max(10, Number(el('scTargetLimit').value) || 201), allowRejoin: Boolean(el('scAllowRejoin').checked), rejoinRule: el('scRejoinRule').value || 'highest_plus_1' }, entries: [] };
-                saveScState(); renderScBoard(); showView('viewScBoard');
+                scState = {
+                    players: names.slice(0, 7),
+                    rules: {
+                        firstDrop: Math.max(1, Number(el('scFirstDrop').value) || 25),
+                        midDrop: Math.max(1, Number(el('scMidDrop').value) || 50),
+                        fullCount: Math.max(1, Number(el('scFullCount').value) || 80),
+                        targetLimit: Math.max(10, Number(el('scTargetLimit').value) || 201),
+                        allowRejoin: Boolean(el('scAllowRejoin').checked),
+                        rejoinRule: el('scRejoinRule').value || 'highest_plus_1'
+                    },
+                    entries: []
+                };
+                saveScState();
+                renderScBoard();
+                showView('viewScBoard');
+                showToast('Scorecard started!');
+            });
+            el('btnNextOnlineRound').addEventListener('click', () => {
+                if (nextRoundCountdownTimer) { clearInterval(nextRoundCountdownTimer); nextRoundCountdownTimer = null; }
+                sendAction('nextRound');
             });
             el('scSortMode').addEventListener('change', (e) => { scSortMode = e.target.value; renderScBoard(); });
             el('btnScLastGame').addEventListener('click', restoreLastGame);
@@ -2291,7 +2542,10 @@
             el('btnSortHand').addEventListener('click', () => { if (!roomState || !roomState.hands || !roomState.hands[myPeerId]) return; myHandGroups = computeSmartSortedGroups([...roomState.hands[myPeerId]], roomState.wildCard ? roomState.wildCard.rank : ''); syncGroupsToHost(); renderOnlineGameUI(); showToast('Hand sorted!'); });
             if (el('btnToggleTurnAlert')) { updateTurnAlertBtnUI(); el('btnToggleTurnAlert').addEventListener('click', () => { turnAlertEnabled = !turnAlertEnabled; try { localStorage.setItem('f3_rummy_turn_alert', turnAlertEnabled ? '1' : '0'); } catch (e) {} updateTurnAlertBtnUI(); if (turnAlertEnabled) playYourTurnAlert(); }); }
             if (el('btnToggleAutoSort')) { updateAutoSortBtnUI(); el('btnToggleAutoSort').addEventListener('click', () => { autoSortEnabled = !autoSortEnabled; try { localStorage.setItem('f3_rummy_autosort', autoSortEnabled ? '1' : '0'); } catch (e) {} updateAutoSortBtnUI(); }); }
-            el('btnNextOnlineRound').addEventListener('click', () => sendAction('nextRound'));
+            el('btnNextOnlineRound').addEventListener('click', () => {
+                if (nextRoundCountdownTimer) { clearInterval(nextRoundCountdownTimer); nextRoundCountdownTimer = null; }
+                sendAction('nextRound');
+            });
             el('btnGameScores').addEventListener('click', showOnlineScoresModal);
             el('btnCloseOnlineScores').addEventListener('click', closeOnlineScores);
             el('btnOnlineScoresOk').addEventListener('click', closeOnlineScores);

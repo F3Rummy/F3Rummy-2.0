@@ -4,7 +4,7 @@
   "start_url": "/F3Rummy-2.0/",
   "scope": "/F3Rummy-2.0/",
   "display": "standalone",
-  "orientation": "landscape",
+  "orientation": "any",
   "background_color": "#050d1a",
   "theme_color": "#0f2038",
   "icons": [
